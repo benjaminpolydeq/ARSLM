@@ -1,4 +1,4 @@
-"""Core building blocks for ARSLM (attention + recurrent)."""
+"""Core building blocks for ARSLM (attention + recurrent + ARSCell)."""
 
 from arslm.core.attention import (
     AdaptiveAttention,
@@ -14,6 +14,7 @@ from arslm.core.recurrent import (
     AdaptiveRNN,
     StackedRecurrent,
 )
+from arslm.core.ars_cell import ARSCell, ARSCellStack
 
 __all__ = [
     "AdaptiveAttention",
@@ -26,4 +27,6 @@ __all__ = [
     "AdaptiveLSTM",
     "AdaptiveRNN",
     "StackedRecurrent",
+    "ARSCell",
+    "ARSCellStack",
 ]
