@@ -1,12 +1,23 @@
 """
 ARSLM — Adaptive Recurrent State Language Model
 
-A lightweight from-scratch hybrid language model combining
-adaptive recurrent networks and attention mechanisms.
+Default path: hybrid blocks with ARSCell recurrent backend.
+Legacy LSTM/GRU/RNN backends remain available via ARSLMConfig.recurrent_type.
 """
 
 from arslm.config import ARSLMConfig
 from arslm.model import ARSLM
+from arslm.core.ars_cell import ARSCell, ARSCellSequence, ARSCellStack
+from arslm.ars_native import ARSNativeConfig, ARSNativeLM
 
-__version__ = "0.2.0"
-__all__ = ["ARSLM", "ARSLMConfig", "__version__"]
+__version__ = "0.3.0"
+__all__ = [
+    "ARSLM",
+    "ARSLMConfig",
+    "ARSCell",
+    "ARSCellStack",
+    "ARSCellSequence",
+    "ARSNativeLM",
+    "ARSNativeConfig",
+    "__version__",
+]

@@ -14,7 +14,7 @@ from arslm.core.recurrent import (
     AdaptiveRNN,
     StackedRecurrent,
 )
-from arslm.core.ars_cell import ARSCell, ARSCellStack
+from arslm.core.ars_cell import ARSCell, ARSCellSequence, ARSCellStack
 
 __all__ = [
     "AdaptiveAttention",
@@ -29,4 +29,5 @@ __all__ = [
     "StackedRecurrent",
     "ARSCell",
     "ARSCellStack",
+    "ARSCellSequence",
 ]
