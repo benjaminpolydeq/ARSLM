@@ -14,7 +14,13 @@ from arslm.core.recurrent import (
     AdaptiveRNN,
     StackedRecurrent,
 )
-from arslm.core.ars_cell import ARSCell, ARSCellStack
+from arslm.core.ars_cell import (
+    ARSCell,
+    ARSCellFused,
+    ARSCellSequence,
+    ARSCellStack,
+)
+from arslm.core.compile_utils import compile_arscell_step, maybe_compile
 
 __all__ = [
     "AdaptiveAttention",
@@ -28,5 +34,9 @@ __all__ = [
     "AdaptiveRNN",
     "StackedRecurrent",
     "ARSCell",
+    "ARSCellFused",
     "ARSCellStack",
+    "ARSCellSequence",
+    "maybe_compile",
+    "compile_arscell_step",
 ]
