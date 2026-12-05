@@ -1,34 +1,24 @@
 """
 ARSCell — Adaptive Recurrent State Cell
 
-Ported and cleaned from the experimental Colab lab notebook
-(https://colab.research.google.com/drive/1lyLo8h6TZ2lLXfWTQL6Ja2-3ZENAErBY).
+Ported and cleaned from the experimental Colab lab notebook.
 
-This is the custom cell that was missing from the hybrid LSTM-based path
-in arslm/model.py. It is intentionally self-contained and does not depend
-on HuggingFace, LoRA, or RAG.
-
-Update rule (as implemented):
+Update rule:
 
     ctx = [h_{t-1}, h_{t-2}, x_t]
     candidate = MLP_c(ctx)
-    gate      = σ(MLP_g(ctx))          # scalar in (0, 1) per batch item
+    gate      = σ(MLP_g(ctx))
     residual  = W_x x_t
     h_t       = h_{t-1} + gate * candidate + α * residual
     h_t       = LayerNorm(Dropout(h_t))
-
-Note: the difference (h_{t-1} - h_{t-2}) is computed in the Colab original
-but the gate/candidate networks consume the concatenated context, not the
-difference vector alone. This port preserves that behaviour.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 class ARSCell(nn.Module):
@@ -69,19 +59,6 @@ class ARSCell(nn.Module):
         h_prev1: torch.Tensor,
         x: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            h_prev2: (batch, hidden_size) state at t-2
-            h_prev1: (batch, hidden_size) state at t-1
-            x:       (batch, input_size)  input at t
-
-        Returns:
-            h_t:  (batch, hidden_size)
-            gate: (batch,) adaptive gate values
-        """
-        # diff is part of the original design note; kept for clarity / future use
-        _diff = h_prev1 - h_prev2
-
         ctx = torch.cat([h_prev1, h_prev2, x], dim=-1)
         candidate = self.candidate_mlp(ctx)
         gate = self.gate_net(ctx).squeeze(-1)
@@ -93,11 +70,7 @@ class ARSCell(nn.Module):
 
 
 class ARSCellStack(nn.Module):
-    """
-    Stack of ARSCell layers run token-by-token.
-
-    Layer 0 consumes input_size features; deeper layers consume hidden_size.
-    """
+    """Stack of ARSCell layers run token-by-token."""
 
     def __init__(
         self,
@@ -130,12 +103,11 @@ class ARSCellStack(nn.Module):
 
     def init_states(
         self, batch_size: int, device: torch.device, dtype: torch.dtype
-    ) -> Tuple[list, list]:
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         zeros = [
             torch.zeros(batch_size, self.hidden_size, device=device, dtype=dtype)
             for _ in range(self.num_layers)
         ]
-        # return copies for h_{t-2} and h_{t-1}
         return [z.clone() for z in zeros], [z.clone() for z in zeros]
 
     def step(
@@ -144,14 +116,6 @@ class ARSCellStack(nn.Module):
         h_prev2_list: list,
         h_prev1_list: list,
     ) -> Tuple[torch.Tensor, list, list, torch.Tensor]:
-        """
-        Process one time step.
-
-        Returns:
-            h_top: new top-layer hidden state (batch, hidden)
-            new_h_prev2_list, new_h_prev1_list
-            gate: gate from the last layer (batch,)
-        """
         h_in = x
         new_prev2, new_prev1 = [], []
         gate = None
@@ -161,7 +125,74 @@ class ARSCellStack(nn.Module):
             h_out, gate = cell(h_prev2_list[layer], h_prev1_list[layer], h_in)
             new_prev2.append(h_prev1_list[layer])
             new_prev1.append(h_out)
-            h_in = h_out  # next layer input
+            h_in = h_out
 
         assert h_out is not None and gate is not None
         return h_out, new_prev2, new_prev1, gate
+
+
+class ARSCellSequence(nn.Module):
+    """
+    Sequence wrapper around ARSCellStack with the same call signature as
+    AdaptiveLSTM / AdaptiveGRU used inside ARSLMBlock:
+
+        output, state = module(input, state)
+
+    where input is (batch, seq, input_size).
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        hidden_size: int,
+        num_layers: int = 1,
+        dropout: float = 0.1,
+        bidirectional: bool = False,
+        residual_scale: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if bidirectional:
+            raise ValueError("ARSCellSequence does not support bidirectional=True")
+
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.stack = ARSCellStack(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout,
+            residual_scale=residual_scale,
+        )
+
+    def forward(
+        self,
+        input: torch.Tensor,
+        hidden_state: Optional[Tuple[list, list]] = None,
+    ) -> Tuple[torch.Tensor, Tuple[list, list]]:
+        """
+        Args:
+            input: (batch, seq, input_size)
+            hidden_state: optional (h_prev2_list, h_prev1_list)
+
+        Returns:
+            output: (batch, seq, hidden_size)
+            state:  (h_prev2_list, h_prev1_list) after last token
+        """
+        batch, seq_len, _ = input.size()
+        if hidden_state is None:
+            h_prev2, h_prev1 = self.stack.init_states(
+                batch, input.device, input.dtype
+            )
+        else:
+            h_prev2, h_prev1 = hidden_state
+
+        outputs = []
+        for t in range(seq_len):
+            h_top, h_prev2, h_prev1, _ = self.stack.step(
+                input[:, t, :], h_prev2, h_prev1
+            )
+            outputs.append(h_top.unsqueeze(1))
+
+        output = torch.cat(outputs, dim=1)
+        return output, (h_prev2, h_prev1)

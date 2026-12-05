@@ -1,6 +1,6 @@
 """Configuration for the ARSLM from-scratch model."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 
@@ -18,8 +18,11 @@ class ARSLMConfig:
     num_attention_heads: int = 8
 
     # Recurrent settings
-    recurrent_type: str = "lstm"  # "lstm" | "gru" | "rnn"
+    # "ars_cell" = native ARSCell (Colab lineage, default after migration)
+    # "lstm" | "gru" | "rnn" = PyTorch Adaptive* wrappers (legacy hybrid path)
+    recurrent_type: str = "ars_cell"
     bidirectional: bool = False
+    ars_residual_scale: float = 0.1
 
     # Attention settings
     attention_dropout: float = 0.1
@@ -45,3 +48,11 @@ class ARSLMConfig:
                 f"hidden_size ({self.hidden_size}) must be divisible by "
                 f"num_attention_heads ({self.num_attention_heads})"
             )
+        allowed = {"ars_cell", "lstm", "gru", "rnn"}
+        if self.recurrent_type.lower() not in allowed:
+            raise ValueError(
+                f"recurrent_type must be one of {sorted(allowed)}, "
+                f"got {self.recurrent_type!r}"
+            )
+        if self.bidirectional and self.recurrent_type.lower() == "ars_cell":
+            raise ValueError("bidirectional=True is not supported with recurrent_type='ars_cell'")

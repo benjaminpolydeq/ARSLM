@@ -1,8 +1,8 @@
 """
 ARSLM — Adaptive Recurrent State Language Model (from-scratch).
 
-A lightweight hybrid architecture combining adaptive recurrent blocks
-and attention mechanisms for sequential language modeling.
+Hybrid architecture: recurrent block (ARSCell by default, or LSTM/GRU/RNN)
++ attention + FFN.
 """
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from arslm.config import ARSLMConfig
-from arslm.core.attention import MultiHeadAttention, AdaptiveAttention, LocalAttention
-from arslm.core.recurrent import AdaptiveLSTM, AdaptiveGRU, AdaptiveRNN
+from arslm.core.attention import AdaptiveAttention, LocalAttention, MultiHeadAttention
+from arslm.core.ars_cell import ARSCellSequence
+from arslm.core.recurrent import AdaptiveGRU, AdaptiveLSTM, AdaptiveRNN
 
 
 class ARSLMBlock(nn.Module):
@@ -24,23 +25,31 @@ class ARSLMBlock(nn.Module):
     def __init__(self, config: ARSLMConfig):
         super().__init__()
         self.config = config
+        rtype = config.recurrent_type.lower()
 
-        # Recurrent component
-        recurrent_cls = {
-            "lstm": AdaptiveLSTM,
-            "gru": AdaptiveGRU,
-            "rnn": AdaptiveRNN,
-        }.get(config.recurrent_type.lower(), AdaptiveLSTM)
+        if rtype == "ars_cell":
+            self.recurrent = ARSCellSequence(
+                input_size=config.hidden_size,
+                hidden_size=config.hidden_size,
+                num_layers=1,
+                dropout=config.hidden_dropout,
+                bidirectional=False,
+                residual_scale=config.ars_residual_scale,
+            )
+        else:
+            recurrent_cls = {
+                "lstm": AdaptiveLSTM,
+                "gru": AdaptiveGRU,
+                "rnn": AdaptiveRNN,
+            }[rtype]
+            self.recurrent = recurrent_cls(
+                input_size=config.hidden_size,
+                hidden_size=config.hidden_size,
+                num_layers=1,
+                dropout=config.hidden_dropout,
+                bidirectional=config.bidirectional,
+            )
 
-        self.recurrent = recurrent_cls(
-            input_size=config.hidden_size,
-            hidden_size=config.hidden_size,
-            num_layers=1,
-            dropout=config.hidden_dropout,
-            bidirectional=config.bidirectional,
-        )
-
-        # Attention component
         if config.use_adaptive_attention:
             self.attention = AdaptiveAttention(
                 hidden_size=config.hidden_size,
@@ -61,7 +70,6 @@ class ARSLMBlock(nn.Module):
                 dropout=config.attention_dropout,
             )
 
-        # Feed-forward
         self.ffn = nn.Sequential(
             nn.Linear(config.hidden_size, config.intermediate_size),
             nn.GELU(),
@@ -80,30 +88,25 @@ class ARSLMBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         recurrent_state=None,
     ) -> Tuple[torch.Tensor, object]:
-        # 1. Recurrent path
         residual = hidden_states
         recurrent_out, new_state = self.recurrent(hidden_states, recurrent_state)
 
-        # Handle possible bidirectional size mismatch
         if recurrent_out.size(-1) != residual.size(-1):
-            # Simple projection if needed (e.g. bidirectional)
             if not hasattr(self, "_recurrent_proj"):
                 self._recurrent_proj = nn.Linear(
-                    recurrent_out.size(-1), residual.size(-1), device=recurrent_out.device
+                    recurrent_out.size(-1),
+                    residual.size(-1),
+                    device=recurrent_out.device,
+                    dtype=recurrent_out.dtype,
                 )
             recurrent_out = self._recurrent_proj(recurrent_out)
 
         hidden_states = self.norm1(residual + recurrent_out)
 
-        # 2. Attention path
         residual = hidden_states
-        if isinstance(self.attention, MultiHeadAttention):
-            attn_out = self.attention(hidden_states, attention_mask)
-        else:
-            attn_out = self.attention(hidden_states, attention_mask)
+        attn_out = self.attention(hidden_states, attention_mask)
         hidden_states = self.norm2(residual + attn_out)
 
-        # 3. FFN
         residual = hidden_states
         hidden_states = self.norm3(residual + self.ffn(hidden_states))
 
@@ -114,8 +117,8 @@ class ARSLM(nn.Module):
     """
     Adaptive Recurrent State Language Model.
 
-    A from-scratch hybrid language model that interleaves adaptive
-    recurrent units and attention for efficient sequence modeling.
+    Default recurrent backend is ARSCell (native). Use
+    config.recurrent_type = "lstm" | "gru" | "rnn" for the legacy path.
     """
 
     def __init__(self, config: ARSLMConfig):
@@ -161,12 +164,10 @@ class ARSLM(nn.Module):
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
 
-        # Embeddings
         positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
         hidden_states = self.embed_tokens(input_ids) + self.embed_positions(positions)
         hidden_states = self.embed_dropout(hidden_states)
 
-        # Stack of hybrid blocks
         recurrent_states = [None] * len(self.layers)
         for i, layer in enumerate(self.layers):
             hidden_states, recurrent_states[i] = layer(
@@ -178,7 +179,6 @@ class ARSLM(nn.Module):
 
         loss = None
         if labels is not None:
-            # Shift for causal LM
             shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
             loss = F.cross_entropy(
@@ -198,7 +198,6 @@ class ARSLM(nn.Module):
         top_k: Optional[int] = 50,
         eos_token_id: Optional[int] = None,
     ) -> torch.Tensor:
-        """Simple autoregressive generation."""
         eos_token_id = eos_token_id or self.config.eos_token_id
         generated = input_ids
 
