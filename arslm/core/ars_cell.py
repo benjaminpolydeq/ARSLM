@@ -1,12 +1,8 @@
 """
 ARSCell — Adaptive Recurrent State Cell
 
-Two implementations:
 - ARSCell: original multi-MLP cell (Colab lineage, reference)
-- ARSCellFused: performance-oriented cell (single fused Linear for
-  candidate + gate, fewer kernel launches)
-
-Default stacks use ARSCellFused.
+- ARSCellFused: fused Linear cell; default uses **vector gate** (dim H)
 """
 
 from __future__ import annotations
@@ -15,6 +11,7 @@ from typing import List, Optional, Tuple, Type
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class ARSCell(nn.Module):
@@ -65,11 +62,16 @@ class ARSCell(nn.Module):
 
 class ARSCellFused(nn.Module):
     """
-    Fused adaptive cell — fewer launches, same high-level update rule.
+    Fused adaptive cell with **vector gate** (quality v2).
 
-    One Linear maps ctx=[h_{t-1}, h_{t-2}, x] -> [candidate (H), gate_logit (1)].
-    Residual from x remains a thin Linear. Then:
-        h_t = LN(Dropout(h_{t-1} + σ(gate) * candidate + α * residual))
+    ctx = [h_{t-1}, h_{t-2}, x_t]
+    [candidate_raw || gate_logits] = Linear(ctx)   # shape (B, 2H)
+    candidate = SiLU(candidate_raw)                 # non-linearity, still 1 matmul
+    gate = σ(gate_logits)                           # (B, H) per-dim gate
+    residual = W_x x_t
+    h_t = LN(Dropout(h_{t-1} + gate ⊙ candidate + α * residual))
+
+    Set ``vector_gate=False`` to recover scalar-gate fused behaviour.
     """
 
     def __init__(
@@ -78,18 +80,33 @@ class ARSCellFused(nn.Module):
         hidden_size: int,
         dropout: float = 0.1,
         residual_scale: float = 0.1,
+        vector_gate: bool = True,
+        candidate_activation: str = "silu",
     ) -> None:
         super().__init__()
         self.input_size = input_size
         self.hidden_size = hidden_size
         self.residual_scale = residual_scale
+        self.vector_gate = vector_gate
+        self.candidate_activation = candidate_activation
 
         ctx_dim = hidden_size * 2 + input_size
-        # single fused projection: candidate (H) + gate logit (1)
-        self.fused = nn.Linear(ctx_dim, hidden_size + 1)
+        out_dim = hidden_size + (hidden_size if vector_gate else 1)
+        self.fused = nn.Linear(ctx_dim, out_dim)
         self.res_proj = nn.Linear(input_size, hidden_size)
         self.dropout = nn.Dropout(dropout)
         self.norm = nn.LayerNorm(hidden_size)
+
+    def _activate_candidate(self, raw: torch.Tensor) -> torch.Tensor:
+        if self.candidate_activation == "silu":
+            return F.silu(raw)
+        if self.candidate_activation == "relu":
+            return F.relu(raw)
+        if self.candidate_activation == "tanh":
+            return torch.tanh(raw)
+        if self.candidate_activation in ("none", "identity", ""):
+            return raw
+        raise ValueError(f"Unknown candidate_activation={self.candidate_activation!r}")
 
     def forward(
         self,
@@ -99,10 +116,17 @@ class ARSCellFused(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         ctx = torch.cat([h_prev1, h_prev2, x], dim=-1)
         fused = self.fused(ctx)
-        candidate = fused[:, : self.hidden_size]
-        gate = torch.sigmoid(fused[:, self.hidden_size])
+        candidate = self._activate_candidate(fused[:, : self.hidden_size])
+
+        if self.vector_gate:
+            gate = torch.sigmoid(fused[:, self.hidden_size :])  # (B, H)
+            update = gate * candidate
+        else:
+            gate = torch.sigmoid(fused[:, self.hidden_size])  # (B,)
+            update = gate.unsqueeze(-1) * candidate
+
         residual = self.res_proj(x)
-        h_t = h_prev1 + gate.unsqueeze(-1) * candidate + self.residual_scale * residual
+        h_t = h_prev1 + update + self.residual_scale * residual
         h_t = self.norm(self.dropout(h_t))
         return h_t, gate
 
@@ -122,6 +146,7 @@ class ARSCellStack(nn.Module):
         dropout: float = 0.1,
         residual_scale: float = 0.1,
         fused: bool = True,
+        vector_gate: bool = True,
     ) -> None:
         super().__init__()
         if num_layers < 1:
@@ -131,19 +156,30 @@ class ARSCellStack(nn.Module):
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.fused = fused
-        cls = _cell_cls(fused)
 
-        self.cells = nn.ModuleList(
-            [
-                cls(
-                    input_size=input_size if i == 0 else hidden_size,
-                    hidden_size=hidden_size,
-                    dropout=dropout,
-                    residual_scale=residual_scale,
+        cells = []
+        for i in range(num_layers):
+            in_dim = input_size if i == 0 else hidden_size
+            if fused:
+                cells.append(
+                    ARSCellFused(
+                        input_size=in_dim,
+                        hidden_size=hidden_size,
+                        dropout=dropout,
+                        residual_scale=residual_scale,
+                        vector_gate=vector_gate,
+                    )
                 )
-                for i in range(num_layers)
-            ]
-        )
+            else:
+                cells.append(
+                    ARSCell(
+                        input_size=in_dim,
+                        hidden_size=hidden_size,
+                        dropout=dropout,
+                        residual_scale=residual_scale,
+                    )
+                )
+        self.cells = nn.ModuleList(cells)
 
     def init_states(
         self, batch_size: int, device: torch.device, dtype: torch.dtype
@@ -174,11 +210,7 @@ class ARSCellStack(nn.Module):
 
 
 class ARSCellSequence(nn.Module):
-    """
-    Sequence wrapper with AdaptiveLSTM-like signature:
-        output, state = module(input, state)
-    input: (batch, seq, input_size)
-    """
+    """Sequence wrapper: output, state = module(input, state)."""
 
     def __init__(
         self,
@@ -189,6 +221,7 @@ class ARSCellSequence(nn.Module):
         bidirectional: bool = False,
         residual_scale: float = 0.1,
         fused: bool = True,
+        vector_gate: bool = True,
     ) -> None:
         super().__init__()
         if bidirectional:
@@ -203,6 +236,7 @@ class ARSCellSequence(nn.Module):
             dropout=dropout,
             residual_scale=residual_scale,
             fused=fused,
+            vector_gate=vector_gate,
         )
 
     def forward(
