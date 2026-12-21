@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Iso-budget char LM on TinyShakespeare: ARSCell vs LSTM.
 
-Expects the Karpathy TinyShakespeare file (public-domain Shakespeare):
-  https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+Learning rate: linear warmup, then cosine decay to 10% of the peak.
 
 Usage:
-  python scripts/train_tinyshakespeare.py --data /path/to/input.txt --steps 120
+  python scripts/train_tinyshakespeare.py --data input.txt --steps 2000 --lr 1e-3 --warmup 100
 """
 
 from __future__ import annotations
@@ -17,6 +16,19 @@ import time
 import torch
 
 from arslm import ARSLM, ARSLMConfig
+
+
+def lr_at(step: int, total: int, base: float, warmup: int, min_ratio: float = 0.1) -> float:
+    """Linear warmup over `warmup` steps, then cosine decay to `min_ratio * base`."""
+    if total <= 1:
+        return base
+    warmup = min(max(warmup, 0), max(total - 1, 0))
+    if step < warmup:
+        return base * float(step + 1) / float(max(warmup, 1))
+    progress = (step - warmup) / float(max(total - warmup, 1))
+    progress = min(max(progress, 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base * (min_ratio + (1.0 - min_ratio) * cosine)
 
 
 def load_split(path: str):
@@ -36,7 +48,7 @@ def batch(src, B, T):
 
 
 @torch.no_grad()
-def eval_ppl(model, val, vocab, T, B, iters):
+def eval_ppl(model, val, T, B, iters):
     model.eval()
     losses = []
     for _ in range(iters):
@@ -46,7 +58,7 @@ def eval_ppl(model, val, vocab, T, B, iters):
     return mean, math.exp(mean)
 
 
-def fit(kind, train, val, vocab, steps, d, T, B, lr):
+def fit(kind, train, val, vocab, steps, d, T, B, lr, warmup):
     torch.manual_seed(0)
     cfg = ARSLMConfig(
         vocab_size=vocab,
@@ -54,10 +66,10 @@ def fit(kind, train, val, vocab, steps, d, T, B, lr):
         num_layers=1,
         num_attention_heads=4,
         intermediate_size=d * 2,
-        max_position_embeddings=T,
+        max_position_embeddings=max(T, 64),
         recurrent_type=kind,
         use_adaptive_attention=False,
-        hidden_dropout=0.1,
+        hidden_dropout=0.0,
         attention_dropout=0.0,
         tie_word_embeddings=True,
     )
@@ -66,34 +78,48 @@ def fit(kind, train, val, vocab, steps, d, T, B, lr):
     best = float("inf")
     t0 = time.perf_counter()
     for step in range(steps):
+        cur = lr_at(step, steps, lr, warmup)
+        for group in opt.param_groups:
+            group["lr"] = cur
         model.train()
         x, y = batch(train, B, T)
         opt.zero_grad()
         loss = model(x, labels=y)["loss"]
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        if step % 40 == 0 or step == steps - 1:
-            _, ppl = eval_ppl(model, val, vocab, T, B, 20)
+        if step % max(steps // 5, 1) == 0 or step == steps - 1:
+            _, ppl = eval_ppl(model, val, T, B, 20)
             best = min(best, ppl)
-            print(f"{kind:8s} step={step:4d} train={loss.item():.3f} val_ppl={ppl:.2f} best={best:.2f}")
-    _, final = eval_ppl(model, val, vocab, T, B, 30)
+            print(
+                f"{kind:8s} step={step:4d} lr={cur:.6f} train={loss.item():.3f} "
+                f"val_ppl={ppl:.2f} best={best:.2f}"
+            )
+    _, final = eval_ppl(model, val, T, B, 30)
     nparams = sum(p.numel() for p in model.parameters())
-    print(f"RESULT {kind} params={nparams} final_ppl={final:.2f} best_ppl={best:.2f} sec={time.perf_counter()-t0:.1f}")
+    print(
+        f"RESULT {kind} params={nparams} final_ppl={final:.2f} best_ppl={best:.2f} "
+        f"sec={time.perf_counter() - t0:.1f}"
+    )
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
-    ap.add_argument("--steps", type=int, default=120)
+    ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--dim", type=int, default=64)
     ap.add_argument("--seq", type=int, default=64)
     ap.add_argument("--batch", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--warmup", type=int, default=100)
     args = ap.parse_args()
     train, val, vocab = load_split(args.data)
-    print(f"train={len(train)} val={len(val)} vocab={vocab}")
+    print(
+        f"train={len(train)} val={len(val)} vocab={vocab} "
+        f"lr={args.lr} warmup={args.warmup} steps={args.steps}"
+    )
     for kind in ("lstm", "ars_cell"):
-        fit(kind, train, val, vocab, args.steps, args.dim, args.seq, args.batch, args.lr)
+        fit(kind, train, val, vocab, args.steps, args.dim, args.seq, args.batch, args.lr, args.warmup)
 
 
 if __name__ == "__main__":
