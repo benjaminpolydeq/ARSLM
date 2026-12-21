@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Iso-budget char LM on TinyShakespeare: ARSCell vs LSTM.
+"""Planned iso-budget char LM: warmup 100, cosine to 10% peak, 2 layers.
 
-Learning rate: linear warmup, then cosine decay to 10% of the peak.
-
-Usage:
-  python scripts/train_tinyshakespeare.py --data input.txt --steps 2000 --lr 1e-3 --warmup 100
+Defaults: steps=2000, batch=32, seq=128, dim=64, lr=1e-3, warmup=100, clip=1.
 """
 
 from __future__ import annotations
@@ -19,7 +16,6 @@ from arslm import ARSLM, ARSLMConfig
 
 
 def lr_at(step: int, total: int, base: float, warmup: int, min_ratio: float = 0.1) -> float:
-    """Linear warmup over `warmup` steps, then cosine decay to `min_ratio * base`."""
     if total <= 1:
         return base
     warmup = min(max(warmup, 0), max(total - 1, 0))
@@ -58,12 +54,12 @@ def eval_ppl(model, val, T, B, iters):
     return mean, math.exp(mean)
 
 
-def fit(kind, train, val, vocab, steps, d, T, B, lr, warmup):
+def fit(kind, train, val, vocab, steps, d, layers, T, B, lr, warmup):
     torch.manual_seed(0)
     cfg = ARSLMConfig(
         vocab_size=vocab,
         hidden_size=d,
-        num_layers=1,
+        num_layers=layers,
         num_attention_heads=4,
         intermediate_size=d * 2,
         max_position_embeddings=max(T, 64),
@@ -77,6 +73,7 @@ def fit(kind, train, val, vocab, steps, d, T, B, lr, warmup):
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     best = float("inf")
     t0 = time.perf_counter()
+    log_every = max(steps // 5, 1)
     for step in range(steps):
         cur = lr_at(step, steps, lr, warmup)
         for group in opt.param_groups:
@@ -88,18 +85,20 @@ def fit(kind, train, val, vocab, steps, d, T, B, lr, warmup):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        if step % max(steps // 5, 1) == 0 or step == steps - 1:
-            _, ppl = eval_ppl(model, val, T, B, 20)
+        if step % log_every == 0 or step == steps - 1:
+            _, ppl = eval_ppl(model, val, T, min(B, 16), 10)
             best = min(best, ppl)
             print(
                 f"{kind:8s} step={step:4d} lr={cur:.6f} train={loss.item():.3f} "
-                f"val_ppl={ppl:.2f} best={best:.2f}"
+                f"val_ppl={ppl:.2f} best={best:.2f}",
+                flush=True,
             )
-    _, final = eval_ppl(model, val, T, B, 30)
+    _, final = eval_ppl(model, val, T, min(B, 16), 20)
     nparams = sum(p.numel() for p in model.parameters())
     print(
         f"RESULT {kind} params={nparams} final_ppl={final:.2f} best_ppl={best:.2f} "
-        f"sec={time.perf_counter() - t0:.1f}"
+        f"sec={time.perf_counter() - t0:.1f}",
+        flush=True,
     )
 
 
@@ -108,18 +107,22 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--dim", type=int, default=64)
-    ap.add_argument("--seq", type=int, default=64)
-    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--seq", type=int, default=128)
+    ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--warmup", type=int, default=100)
     args = ap.parse_args()
     train, val, vocab = load_split(args.data)
     print(
-        f"train={len(train)} val={len(val)} vocab={vocab} "
-        f"lr={args.lr} warmup={args.warmup} steps={args.steps}"
+        f"train={len(train)} val={len(val)} vocab={vocab} steps={args.steps} "
+        f"B={args.batch} T={args.seq} layers={args.layers} lr={args.lr} warmup={args.warmup}"
     )
     for kind in ("lstm", "ars_cell"):
-        fit(kind, train, val, vocab, args.steps, args.dim, args.seq, args.batch, args.lr, args.warmup)
+        fit(
+            kind, train, val, vocab,
+            args.steps, args.dim, args.layers, args.seq, args.batch, args.lr, args.warmup,
+        )
 
 
 if __name__ == "__main__":
