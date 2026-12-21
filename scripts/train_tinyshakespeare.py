@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Planned iso-budget char LM: warmup 100, cosine to 10% peak, 2 layers.
+"""Iso-budget char LM. One causal shift only, inside ARSLM.forward.
 
-Defaults: steps=2000, batch=32, seq=128, dim=64, lr=1e-3, warmup=100, clip=1.
+`labels` must be the same token ids as `input_ids`. The model applies the
+standard next-token shift: CE(logits[:, :-1], labels[:, 1:]). Passing an
+already shifted target trains t+2 and is wrong.
+
+Defaults: steps=2000, batch=32, seq=128, layers=2, lr=1e-3, warmup=100.
 """
 
 from __future__ import annotations
@@ -38,18 +42,16 @@ def load_split(path: str):
 
 def batch(src, B, T):
     ix = torch.randint(0, len(src) - T - 1, (B,))
-    x = torch.stack([src[i : i + T] for i in ix])
-    y = torch.stack([src[i + 1 : i + T + 1] for i in ix])
-    return x, y
+    return torch.stack([src[i : i + T] for i in ix])
 
 
 @torch.no_grad()
-def eval_ppl(model, val, T, B, iters):
+def eval_ppl(model, val, T, iters):
     model.eval()
     losses = []
     for _ in range(iters):
-        x, y = batch(val, B, T)
-        losses.append(model(x, labels=y)["loss"].item())
+        x = batch(val, 8, T)
+        losses.append(model(x, labels=x)["loss"].item())
     mean = sum(losses) / len(losses)
     return mean, math.exp(mean)
 
@@ -79,21 +81,21 @@ def fit(kind, train, val, vocab, steps, d, layers, T, B, lr, warmup):
         for group in opt.param_groups:
             group["lr"] = cur
         model.train()
-        x, y = batch(train, B, T)
+        x = batch(train, B, T)
         opt.zero_grad()
-        loss = model(x, labels=y)["loss"]
+        loss = model(x, labels=x)["loss"]
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         if step % log_every == 0 or step == steps - 1:
-            _, ppl = eval_ppl(model, val, T, min(B, 16), 10)
+            _, ppl = eval_ppl(model, val, T, 10)
             best = min(best, ppl)
             print(
                 f"{kind:8s} step={step:4d} lr={cur:.6f} train={loss.item():.3f} "
                 f"val_ppl={ppl:.2f} best={best:.2f}",
                 flush=True,
             )
-    _, final = eval_ppl(model, val, T, min(B, 16), 20)
+    _, final = eval_ppl(model, val, T, 20)
     nparams = sum(p.numel() for p in model.parameters())
     print(
         f"RESULT {kind} params={nparams} final_ppl={final:.2f} best_ppl={best:.2f} "
