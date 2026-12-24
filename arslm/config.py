@@ -15,7 +15,8 @@ class ARSLMConfig:
     recurrent_type: str = "ars_cell"
     bidirectional: bool = False
     ars_residual_scale: float = 0.1
-    vector_gate: bool = True
+    # Scalar gate matches the pitch. Vector gate remains an opt-in.
+    vector_gate: bool = False
     attention_dropout: float = 0.1
     use_adaptive_attention: bool = True
     local_attention_window: Optional[int] = None
