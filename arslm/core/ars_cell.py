@@ -1,4 +1,4 @@
-"""ARSCell fused with vector gate, plus sequence wrapper."""
+"""ARSCell. Default gate is a scalar that mixes the previous state and the new candidate."""
 
 from __future__ import annotations
 
@@ -7,8 +7,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _mix(h_prev1: torch.Tensor, new: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """g=0 keeps h_prev1, g=1 takes the new candidate. Scalar or vector gate."""
+    if gate.ndim == 1:
+        gate = gate.unsqueeze(-1)
+    return (1.0 - gate) * h_prev1 + gate * new
+
+
 class ARSCell(nn.Module):
-    """Legacy multi-MLP cell (scalar gate). Kept as baseline."""
+    """Legacy MLP cell. Scalar gate."""
 
     def __init__(self, input_size: int, hidden_size: int, dropout: float = 0.1, residual_scale: float = 0.1):
         super().__init__()
@@ -29,13 +36,13 @@ class ARSCell(nn.Module):
         ctx = torch.cat([h_prev1, h_prev2, x], dim=-1)
         candidate = self.candidate_mlp(ctx)
         gate = self.gate_net(ctx).squeeze(-1)
-        residual = self.res_proj(x)
-        h_t = h_prev1 + gate.unsqueeze(-1) * candidate + self.residual_scale * residual
+        new = candidate + self.residual_scale * self.res_proj(x)
+        h_t = _mix(h_prev1, new, gate)
         return self.norm(self.dropout(h_t)), gate
 
 
 class ARSCellFused(nn.Module):
-    """Fused cell. vector_gate=True is the quality default."""
+    """Fused cell. vector_gate=False is the default: one scalar per token."""
 
     def __init__(
         self,
@@ -43,7 +50,7 @@ class ARSCellFused(nn.Module):
         hidden_size: int,
         dropout: float = 0.1,
         residual_scale: float = 0.1,
-        vector_gate: bool = True,
+        vector_gate: bool = False,
         candidate_activation: str = "silu",
     ):
         super().__init__()
@@ -71,19 +78,17 @@ class ARSCellFused(nn.Module):
     def forward(self, h_prev2, h_prev1, x):
         fused = self.fused(torch.cat([h_prev1, h_prev2, x], dim=-1))
         candidate = self._act(fused[:, : self.hidden_size])
+        new = candidate + self.residual_scale * self.res_proj(x)
         if self.vector_gate:
             gate = torch.sigmoid(fused[:, self.hidden_size :])
-            update = gate * candidate
         else:
             gate = torch.sigmoid(fused[:, self.hidden_size])
-            update = gate.unsqueeze(-1) * candidate
-        residual = self.res_proj(x)
-        h_t = h_prev1 + update + self.residual_scale * residual
+        h_t = _mix(h_prev1, new, gate)
         return self.norm(self.dropout(h_t)), gate
 
 
 class ARSCellStack(nn.Module):
-    def __init__(self, input_size, hidden_size, num_layers=1, dropout=0.1, residual_scale=0.1, fused=True, vector_gate=True):
+    def __init__(self, input_size, hidden_size, num_layers=1, dropout=0.1, residual_scale=0.1, fused=True, vector_gate=False):
         super().__init__()
         if num_layers < 1:
             raise ValueError("num_layers must be >= 1")
@@ -116,7 +121,7 @@ class ARSCellStack(nn.Module):
 
 
 class ARSCellSequence(nn.Module):
-    def __init__(self, input_size, hidden_size, num_layers=1, dropout=0.1, bidirectional=False, residual_scale=0.1, fused=True, vector_gate=True):
+    def __init__(self, input_size, hidden_size, num_layers=1, dropout=0.1, bidirectional=False, residual_scale=0.1, fused=True, vector_gate=False):
         super().__init__()
         if bidirectional:
             raise ValueError("ARSCellSequence does not support bidirectional")
