@@ -28,9 +28,10 @@ def test_vector_gate_opt_in():
 def test_closed_scalar_gate_keeps_previous_state():
     hdim = 8
     cell = ARSCellFused(hdim, hdim, dropout=0.0, residual_scale=0.1, vector_gate=False)
-    torch.nn.init.zeros_(cell.fused.weight)
-    torch.nn.init.zeros_(cell.fused.bias)
-    cell.fused.bias[-1] = -40.0
+    with torch.no_grad():
+        cell.fused.weight.zero_()
+        cell.fused.bias.zero_()
+        cell.fused.bias[-1] = -40.0
     h_prev = torch.randn(2, hdim)
     h, g = cell(torch.randn(2, hdim), h_prev, torch.randn(2, hdim))
     assert torch.all(g < 1e-8)
