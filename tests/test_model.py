@@ -65,7 +65,7 @@ class TestARSLMUnit:
         model = ARSLM(small_config)
         model.eval()
         prompt = torch.randint(0, 200, (1, 4))
-        gen = model.generate(prompt, max_new_tokens=5)
+        gen = model.generate(prompt, max_new_tokens=5, eos_token_id=-1)
         assert gen.shape == (1, 9)
 
     def test_num_params(self, small_config):

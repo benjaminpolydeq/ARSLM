@@ -22,7 +22,7 @@ def test_forward_loss_generate():
     assert out["loss"] is not None and torch.isfinite(out["loss"])
     out["loss"].backward()
     m.eval()
-    g = m.generate(x[:1, :3], max_new_tokens=3, top_k=5)
+    g = m.generate(x[:1, :3], max_new_tokens=3, top_k=5, eos_token_id=-1)
     assert g.shape[1] == 6
 
 def test_lstm_baseline_still_runs():

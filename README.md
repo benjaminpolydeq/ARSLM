@@ -107,6 +107,11 @@ generated = model.generate(prompt, max_new_tokens=20, temperature=0.8)
 print(generated.shape)
 ```
 
+Generation keeps the complete prompt and output, but each forward pass uses only
+the most recent `max_position_embeddings` tokens. Older context is discarded
+and position indices restart at zero when the window slides. This is bounded
+context generation, not state or key/value caching.
+
 ---
 
 ## Current status

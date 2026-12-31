@@ -132,10 +132,18 @@ class ARSLM(nn.Module):
 
     @torch.no_grad()
     def generate(self, input_ids, max_new_tokens=50, temperature=1.0, top_k=50, eos_token_id=None):
+        """Append tokens using at most max_position_embeddings tokens of context.
+
+        The returned sequence keeps the full prompt and all generated tokens.
+        Once the context window fills, older tokens are dropped from each
+        forward pass and learned positions restart at zero.
+        """
         eos_token_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
         generated = input_ids
+        context_length = self.embed_positions.num_embeddings
         for _ in range(max_new_tokens):
-            logits = self.forward(generated)["logits"][:, -1, :] / max(temperature, 1e-8)
+            context = generated[:, -context_length:]
+            logits = self.forward(context)["logits"][:, -1, :] / max(temperature, 1e-8)
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits = logits.clone()
