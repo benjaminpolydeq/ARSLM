@@ -52,7 +52,10 @@ class TestARSNativeLM:
         out["loss"].backward()
 
     def test_generate(self):
-        cfg = ARSNativeConfig(vocab_size=50, emb_dim=32, hidden_size=64, num_layers=1, dropout=0.0)
+        cfg = ARSNativeConfig(
+            vocab_size=50, emb_dim=32, hidden_size=64, num_layers=1,
+            dropout=0.0, eos_token_id=-1,
+        )
         model = ARSNativeLM(cfg)
         model.eval()
         prompt = torch.randint(0, 50, (1, 4))

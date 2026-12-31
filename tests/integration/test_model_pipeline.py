@@ -121,13 +121,15 @@ class TestModelForwardIntegration:
 class TestGenerationIntegration:
     def test_generate_extends_sequence(self, model: ARSLM, config: ARSLMConfig):
         prompt = torch.randint(0, config.vocab_size, (1, 4))
-        generated = model.generate(prompt, max_new_tokens=6, temperature=1.0, top_k=20)
+        generated = model.generate(
+            prompt, max_new_tokens=6, temperature=1.0, top_k=20, eos_token_id=-1
+        )
         assert generated.shape[0] == 1
         assert generated.shape[1] == 4 + 6
 
     def test_generate_respects_max_new_tokens(self, model: ARSLM, config: ARSLMConfig):
         prompt = torch.randint(0, config.vocab_size, (2, 3))
-        generated = model.generate(prompt, max_new_tokens=5, temperature=0.8)
+        generated = model.generate(prompt, max_new_tokens=5, temperature=0.8, eos_token_id=-1)
         assert generated.shape == (2, 3 + 5)
 
 
