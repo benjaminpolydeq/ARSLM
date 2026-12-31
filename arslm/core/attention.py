@@ -47,9 +47,11 @@ class ScaledDotProductAttention(nn.Module):
         # Calculate attention scores
         scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)
         
-        # Apply mask if provided
+        # 1 = keep, 0 = block. A fully blocked row would make softmax NaN.
         if mask is not None:
-            scores = scores.masked_fill(mask == 0, float('-inf'))
+            blocked = mask == 0
+            scores = scores.masked_fill(blocked, float("-inf"))
+            scores = scores.masked_fill(blocked.all(dim=-1, keepdim=True), 0.0)
         
         # Apply softmax
         attention_weights = F.softmax(scores, dim=-1)
@@ -104,6 +106,29 @@ class MultiHeadAttention(nn.Module):
         
         self.dropout = nn.Dropout(dropout)
         
+
+    def _keep_mask(self, attention_mask, batch_size, q_len, k_len, device, dtype, causal):
+        """1 keeps a key. Self-attention is causal: position i cannot see j > i."""
+        if causal:
+            keep = torch.tril(torch.ones(q_len, k_len, device=device, dtype=dtype))
+        else:
+            keep = torch.ones(q_len, k_len, device=device, dtype=dtype)
+        keep = keep.view(1, 1, q_len, k_len).expand(batch_size, 1, q_len, k_len).clone()
+        if attention_mask is None:
+            return keep
+        m = attention_mask.to(dtype=dtype)
+        if m.dim() == 2 and m.size(0) == batch_size and m.size(1) == k_len:
+            keep = keep * m[:, None, None, :]
+        elif m.dim() == 2 and m.size(0) == q_len and m.size(1) == k_len:
+            keep = keep * m.view(1, 1, q_len, k_len)
+        elif m.dim() == 3 and m.size(-2) == q_len and m.size(-1) == k_len:
+            keep = keep * m[:, None, :, :]
+        elif m.dim() == 4 and m.size(-2) == q_len and m.size(-1) == k_len:
+            keep = keep * m
+        else:
+            raise ValueError(f"unsupported attention_mask shape {tuple(attention_mask.shape)}")
+        return keep
+
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         """Split hidden states into multiple attention heads."""
         batch_size, seq_length, hidden_size = x.size()
@@ -154,16 +179,15 @@ class MultiHeadAttention(nn.Module):
         key = self._split_heads(key)
         value = self._split_heads(value)
         
-        # Prepare attention mask
-        if attention_mask is not None:
-            # Expand mask for all heads
-            attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
-            attention_mask = attention_mask.expand(
-                batch_size, 1, seq_length, seq_length
-            )
+        k_len = key.size(2)
+        causal = key_value_states is None
+        attn_mask = self._keep_mask(
+            attention_mask, batch_size, seq_length, k_len,
+            hidden_states.device, hidden_states.dtype, causal,
+        )
         
         # Apply attention
-        attn_output, attn_weights = self.attention(query, key, value, attention_mask)
+        attn_output, attn_weights = self.attention(query, key, value, attn_mask)
         
         # Merge heads
         attn_output = self._merge_heads(attn_output)
@@ -292,9 +316,8 @@ class AdaptiveAttention(nn.Module):
         # Get alternative output
         alt_output = self.alt_attention(hidden_states)
         
-        # Calculate gating weights based on mean pooling
-        pooled = hidden_states.mean(dim=1, keepdim=True)
-        gate_weight = self.gate(pooled)
+        # Per position. A mean over the whole sequence would leak future tokens.
+        gate_weight = self.gate(hidden_states)
         
         # Combine outputs
         output = gate_weight * attn_output + (1 - gate_weight) * alt_output
@@ -326,15 +349,10 @@ class LocalAttention(nn.Module):
         device: torch.device
     ) -> torch.Tensor:
         """Create mask for local attention window."""
-        mask = torch.ones(seq_length, seq_length, device=device)
-        
-        for i in range(seq_length):
-            start = max(0, i - self.window_size // 2)
-            end = min(seq_length, i + self.window_size // 2 + 1)
-            mask[i, :start] = 0
-            mask[i, end:] = 0
-        
-        return mask
+        idx = torch.arange(seq_length, device=device)
+        past = idx.view(1, -1) <= idx.view(-1, 1)
+        near = (idx.view(-1, 1) - idx.view(1, -1)) < self.window_size
+        return (past & near).to(dtype=torch.float32)
     
     def forward(
         self,
